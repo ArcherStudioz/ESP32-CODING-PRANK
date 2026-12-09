@@ -436,9 +436,9 @@ void setupWeb() {
   const char *hdrs[] = {"X-Pass"};
   server.collectHeaders(hdrs, 1);
 
-  server.on("/", HTTP_GET, []() { server.sendHeader("Cache-Control", "no-store"); server.send_P(200, "text/html", PORTAL_HTML); });
-  server.on("/admin", HTTP_GET, []() { server.sendHeader("Cache-Control", "no-store"); server.send_P(200, "text/html", ADMIN_HTML); });
-  server.on("/snd.js", HTTP_GET, []() { server.send_P(200, "application/javascript", SND_JS); });
+  server.on("/", HTTP_GET, []() { server.sendHeader("Cache-Control", "no-store"); server.send(200, "text/html", PORTAL_HTML); });
+  server.on("/admin", HTTP_GET, []() { server.sendHeader("Cache-Control", "no-store"); server.send(200, "text/html", ADMIN_HTML); });
+  server.on("/snd.js", HTTP_GET, []() { server.send(200, "application/javascript", SND_JS); });
 
   server.on("/api/state", HTTP_GET, []() { sendJson(stateJson(clientIp())); });
 
