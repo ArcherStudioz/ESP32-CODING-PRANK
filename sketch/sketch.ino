@@ -23,6 +23,11 @@
 #include <esp_wifi.h>
 #include <esp_idf_version.h>
 #include "web_pages.h"
+#include "types.h"
+#if __has_include("esp_wifi_ap_get_sta_list.h")
+#include "esp_wifi_ap_get_sta_list.h"
+#define HAVE_STA_IP 1
+#endif
 
 // ---------------------------------------------------------------- pins
 const int PIN_COMMON = 0;
@@ -37,15 +42,7 @@ const IPAddress AP_IP(10, 0, 0, 1);
 const IPAddress AP_MASK(255, 255, 255, 0);
 
 // ---------------------------------------------------------------- settings
-struct Cfg {
-  String apSsid, apPass;
-  String u1s, u1p, u2s, u2p;
-  String adminPass;
-  int mins[5];
-  int pmax, slotTo, vol;
-  bool sndOn;
-  String sIns, sCoin, sDone, sEnd;
-} cfg;
+Cfg cfg;
 
 Preferences prefs;
 uint32_t totalPesos = 0;
@@ -92,7 +89,7 @@ void saveCfg() {
 }
 
 // ---------------------------------------------------------------- helpers
-String B(bool v) { return v ? "true" : "false"; }
+String jb(bool v) { return v ? "true" : "false"; }
 String jesc(const String &s) {
   String o;
   for (size_t i = 0; i < s.length(); i++) {
@@ -127,16 +124,6 @@ void ledTask() {
 }
 
 // ---------------------------------------------------------------- sessions
-struct Sess {
-  bool used;
-  uint32_t ip;
-  int32_t secs;
-  bool online, paused;
-  uint8_t pauses;
-  uint16_t coinSeq;
-  uint8_t lastCoin;
-  uint32_t seen;
-};
 const int MAXS = 24;
 Sess sess[MAXS];
 
@@ -168,7 +155,7 @@ bool authorized(uint32_t key) {
 
 // ---------------------------------------------------------------- kick (disconnect) a client so NAT flows stop
 void kickIp(uint32_t key) {
-#if ESP_IDF_VERSION_MAJOR >= 5
+#if defined(HAVE_STA_IP)
   wifi_sta_list_t wl;
   wifi_sta_mac_ip_list_t ml;
   if (esp_wifi_ap_get_sta_list(&wl) != ESP_OK) return;
@@ -321,7 +308,6 @@ void staTask() {
 
 // ---------------------------------------------------------------- DNS (captive portal + forwarding)
 WiFiUDP dnsSrv, dnsUp;
-struct Pend { bool used; uint16_t id; uint16_t origId; IPAddress cip; uint16_t cport; uint32_t t; };
 Pend pend[16];
 
 IPAddress upstreamDns() {
@@ -397,12 +383,14 @@ void sendJson(const String &j) {
   server.send(200, "application/json", j);
 }
 
-String stateJson(const IPAddress &ip, const String &msg = "") {
+String stateJson(const IPAddress &ip, const String &msg);
+String stateJson(const IPAddress &ip) { return stateJson(ip, String("")); }
+String stateJson(const IPAddress &ip, const String &msg) {
   Sess *s = getSess(ip, true);
   bool mine = s && slotActive && slotIp == s->ip;
   String j = "{\"ok\":1";
-  j += ",\"online\":" + B(s && s->online);
-  j += ",\"paused\":" + B(s && s->paused);
+  j += ",\"online\":" + jb(s && s->online);
+  j += ",\"paused\":" + jb(s && s->paused);
   j += ",\"secs\":" + String(s ? s->secs : 0);
   j += ",\"pauses\":" + String(s ? s->pauses : 0);
   j += ",\"pmax\":" + String(cfg.pmax);
@@ -410,10 +398,10 @@ String stateJson(const IPAddress &ip, const String &msg = "") {
   j += ",\"lastCoin\":" + String(s ? s->lastCoin : 0);
   long left = slotActive ? (long)cfg.slotTo - (long)((millis() - slotLast) / 1000UL) : 0;
   if (left < 0) left = 0;
-  j += ",\"slot\":{\"active\":" + B(slotActive) + ",\"mine\":" + B(mine) + ",\"pesos\":" + String(mine ? slotPesos : 0) + ",\"left\":" + String(left) + "}";
+  j += ",\"slot\":{\"active\":" + jb(slotActive) + ",\"mine\":" + jb(mine) + ",\"pesos\":" + String(mine ? slotPesos : 0) + ",\"left\":" + String(left) + "}";
   j += ",\"rates\":[";
   for (int i = 0; i < 5; i++) { if (i) j += ","; j += String(cfg.mins[i]); }
-  j += "],\"snd\":{\"on\":" + B(cfg.sndOn) + ",\"vol\":" + String(cfg.vol) + ",\"ins\":\"" + jesc(cfg.sIns) + "\",\"coin\":\"" + jesc(cfg.sCoin) +
+  j += "],\"snd\":{\"on\":" + jb(cfg.sndOn) + ",\"vol\":" + String(cfg.vol) + ",\"ins\":\"" + jesc(cfg.sIns) + "\",\"coin\":\"" + jesc(cfg.sCoin) +
        "\",\"done\":\"" + jesc(cfg.sDone) + "\",\"end\":\"" + jesc(cfg.sEnd) + "\"}";
   if (msg.length()) j += ",\"msg\":\"" + jesc(msg) + "\"";
   j += "}";
@@ -488,7 +476,7 @@ void setupWeb() {
     if (!adminOk()) return;
     String j = "{\"mins\":[";
     for (int i = 0; i < 5; i++) { if (i) j += ","; j += String(cfg.mins[i]); }
-    j += "],\"pmax\":" + String(cfg.pmax) + ",\"slotTo\":" + String(cfg.slotTo) + ",\"vol\":" + String(cfg.vol) + ",\"sndOn\":" + B(cfg.sndOn);
+    j += "],\"pmax\":" + String(cfg.pmax) + ",\"slotTo\":" + String(cfg.slotTo) + ",\"vol\":" + String(cfg.vol) + ",\"sndOn\":" + jb(cfg.sndOn);
     j += ",\"apSsid\":\"" + jesc(cfg.apSsid) + "\",\"apPass\":\"" + jesc(cfg.apPass) + "\"";
     j += ",\"u1s\":\"" + jesc(cfg.u1s) + "\",\"u1p\":\"" + jesc(cfg.u1p) + "\",\"u2s\":\"" + jesc(cfg.u2s) + "\",\"u2p\":\"" + jesc(cfg.u2p) + "\"";
     j += ",\"adminPass\":\"" + jesc(cfg.adminPass) + "\"";
@@ -499,10 +487,10 @@ void setupWeb() {
   server.on("/api/admin/status", HTTP_GET, []() {
     if (!adminOk()) return;
     bool sta = WiFi.status() == WL_CONNECTED;
-    String j = "{\"sta\":" + B(sta) + ",\"staState\":\"" + String(staStateName()) + "\"";
+    String j = "{\"sta\":" + jb(sta) + ",\"staState\":\"" + String(staStateName()) + "\"";
     j += ",\"ssid\":\"" + jesc(sta ? WiFi.SSID() : String("")) + "\",\"staIp\":\"" + (sta ? WiFi.localIP().toString() : String("")) + "\"";
     j += ",\"rssi\":" + String(sta ? WiFi.RSSI() : 0) + ",\"clients\":" + String(WiFi.softAPgetStationNum());
-    j += ",\"total\":" + String(totalPesos) + ",\"slot\":" + B(slotActive) + ",\"slotIp\":\"" + IPAddress(slotIp).toString() + "\"";
+    j += ",\"total\":" + String(totalPesos) + ",\"slot\":" + jb(slotActive) + ",\"slotIp\":\"" + IPAddress(slotIp).toString() + "\"";
     j += ",\"up\":" + String(millis() / 1000UL) + ",\"heap\":" + String(ESP.getFreeHeap());
     j += ",\"pins\":[";
     for (int i = 0; i < 5; i++) { if (i) j += ","; j += (digitalRead(COIN_PIN[i]) == LOW) ? "1" : "0"; }
@@ -513,7 +501,7 @@ void setupWeb() {
       if (!sess[i].online && !sess[i].paused && sess[i].secs == 0) continue;
       if (!first) j += ",";
       first = false;
-      j += "{\"ip\":\"" + IPAddress(sess[i].ip).toString() + "\",\"secs\":" + String(sess[i].secs) + ",\"online\":" + B(sess[i].online) + ",\"paused\":" + B(sess[i].paused) + ",\"pauses\":" + String(sess[i].pauses) + "}";
+      j += "{\"ip\":\"" + IPAddress(sess[i].ip).toString() + "\",\"secs\":" + String(sess[i].secs) + ",\"online\":" + jb(sess[i].online) + ",\"paused\":" + jb(sess[i].paused) + ",\"pauses\":" + String(sess[i].pauses) + "}";
     }
     j += "]}";
     sendJson(j);
