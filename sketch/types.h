@@ -9,6 +9,7 @@ struct Cfg {
   int mins[5];
   int pmax, slotTo, vol;
   bool sndOn;
+  int spkMs, spkHz;
   String sIns, sCoin, sDone, sEnd;
 };
 

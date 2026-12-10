@@ -1,5 +1,5 @@
 // ============================================================================
-//  PisoWifi_archer  -  ESP32-C3 Super Mini coin-operated WiFi
+//  Archer Piso WiFi  -  ESP32-C3 Super Mini coin-operated WiFi
 //
 //  WIRING (coin slot: 1 common wire + 1 signal wire per coin type)
 //    GPIO0  = common  (driven LOW by the ESP32, acts like a ground for the coin contacts)
@@ -10,6 +10,7 @@
 //    GPIO5  = 20 peso  signal
 //    GPIO6, GPIO7 = "insert coin" LEDs (HIGH while the coin slot is open)  -> LED + resistor to GND
 //    GPIO8  = onboard blue LED (active LOW)
+//    GPIO10 = tiny speaker (+ through ~100 ohm, other side to GND)  -> buzzer beep on DONE
 //
 //  A coin = the signal pin is pulled LOW (shorted to GPIO0) -> counted once.
 // ============================================================================
@@ -22,7 +23,9 @@
 #include <esp_random.h>
 #include <esp_wifi.h>
 #include <esp_idf_version.h>
+#include <LittleFS.h>
 #include "web_pages.h"
+#include "sound_data.h"
 #include "types.h"
 #if __has_include("esp_wifi_ap_get_sta_list.h")
 #include "esp_wifi_ap_get_sta_list.h"
@@ -35,7 +38,12 @@ const int COIN_PIN[5] = {1, 2, 3, 4, 5};
 const int COIN_VAL[5] = {1, 5, 10, 15, 20};
 const int LED_SLOT[2] = {6, 7};
 const int LED_BLUE    = 8;          // Super Mini onboard LED (active LOW)
-const uint32_t COIN_DEBOUNCE_MS = 60;
+const int PIN_SPK     = 10;         // tiny speaker
+const uint32_t COIN_DEBOUNCE_MS = 80;
+const uint32_t COIN_GAP_MS = 300;   // after the light goes out, wait this long before the next coin counts
+const size_t MAX_MP3 = 300000;      // biggest custom MP3 you can upload
+bool fsOk = false;
+uint32_t soundVer = 1;
 
 // ---------------------------------------------------------------- network
 const IPAddress AP_IP(10, 0, 0, 1);
@@ -49,7 +57,11 @@ uint32_t totalPesos = 0;
 
 void loadCfg() {
   prefs.begin("piso", false);
-  cfg.apSsid    = prefs.getString("apSsid", "PisoWifi_archer");
+  if (prefs.getInt("ver", 0) < 2) {          // new defaults (name + mp3 sounds) once
+    prefs.remove("apSsid"); prefs.remove("sIns"); prefs.remove("sCoin"); prefs.remove("sDone"); prefs.remove("sEnd");
+    prefs.putInt("ver", 2);
+  }
+  cfg.apSsid    = prefs.getString("apSsid", "Archer piso wifi");
   cfg.apPass    = prefs.getString("apPass", "");
   cfg.u1s       = prefs.getString("u1s", "Jms_5GHz");
   cfg.u1p       = prefs.getString("u1p", "Emilia@Jms2");
@@ -62,10 +74,12 @@ void loadCfg() {
   cfg.slotTo = prefs.getInt("slotTo", 60);
   cfg.vol    = prefs.getInt("vol", 80);
   cfg.sndOn  = prefs.getBool("sndOn", true);
-  cfg.sIns   = prefs.getString("sIns", "start");
-  cfg.sCoin  = prefs.getString("sCoin", "coin");
-  cfg.sDone  = prefs.getString("sDone", "done");
+  cfg.sIns   = prefs.getString("sIns", "mp3coin");
+  cfg.sCoin  = prefs.getString("sCoin", "mp3coin");
+  cfg.sDone  = prefs.getString("sDone", "mp3done");
   cfg.sEnd   = prefs.getString("sEnd", "alarm");
+  cfg.spkMs  = prefs.getInt("spkMs", 1000);
+  cfg.spkHz  = prefs.getInt("spkHz", 2500);
   totalPesos = prefs.getUInt("tot", 0);
 }
 
@@ -86,6 +100,8 @@ void saveCfg() {
   prefs.putString("sCoin", cfg.sCoin);
   prefs.putString("sDone", cfg.sDone);
   prefs.putString("sEnd", cfg.sEnd);
+  prefs.putInt("spkMs", cfg.spkMs);
+  prefs.putInt("spkHz", cfg.spkHz);
 }
 
 // ---------------------------------------------------------------- helpers
@@ -105,6 +121,7 @@ String jesc(const String &s) {
 int blinkLeft = 0;
 bool blueOn = false;
 uint32_t blueT = 0;
+uint32_t ledIdleSince = 0;
 const uint32_t BLINK_ON = 150, BLINK_OFF = 150;
 
 void blink(int n) { blinkLeft += n; }
@@ -117,10 +134,25 @@ void ledTask() {
     } else if (blueOn && now - blueT >= BLINK_ON) {
       blueOn = false; blueT = now; digitalWrite(LED_BLUE, HIGH);      // off
       blinkLeft--;
+      if (blinkLeft == 0) ledIdleSince = now;
     }
   } else if (blueOn) {
     blueOn = false; digitalWrite(LED_BLUE, HIGH);
   }
+}
+
+bool ledBusy() { return blinkLeft > 0 || blueOn; }
+
+// ---------------------------------------------------------------- speaker (buzzer-style beep)
+bool spkOn = false;
+uint32_t spkOffAt = 0;
+void spkBeep() {
+  if (cfg.spkMs <= 0) return;
+  ledcWriteTone(PIN_SPK, cfg.spkHz);
+  spkOn = true; spkOffAt = millis() + (uint32_t)cfg.spkMs;
+}
+void spkTask() {
+  if (spkOn && (int32_t)(millis() - spkOffAt) >= 0) { ledcWriteTone(PIN_SPK, 0); spkOn = false; }
 }
 
 // ---------------------------------------------------------------- sessions
@@ -192,6 +224,7 @@ bool slotClose(bool finish) {
   if (finish && s && s->secs > 0) {
     s->online = true; s->paused = false;
     blink(3);                     // blue LED: 3 blinks, access granted
+    spkBeep();                    // speaker: buzzer beep (1 sec)
     granted = true;
   }
   slotActive = false; slotIp = 0; slotPesos = 0;
@@ -230,7 +263,10 @@ void coinTask() {
   for (int i = 0; i < 5; i++) {
     uint16_t n;
     portENTER_CRITICAL(&coinMux); n = coinPending[i]; coinPending[i] = 0; portEXIT_CRITICAL(&coinMux);
-    while (n--) onCoin(i);
+    if (n == 0) continue;
+    // one coin at a time: wait until the light is out, ignore anything dropped while it is lit
+    if (ledBusy() || millis() - ledIdleSince < COIN_GAP_MS) continue;
+    onCoin(i);
   }
   if (slotActive && millis() - slotLast > (uint32_t)cfg.slotTo * 1000UL) slotClose(true);
 }
@@ -403,6 +439,7 @@ String stateJson(const IPAddress &ip, const String &msg) {
   for (int i = 0; i < 5; i++) { if (i) j += ","; j += String(cfg.mins[i]); }
   j += "],\"snd\":{\"on\":" + jb(cfg.sndOn) + ",\"vol\":" + String(cfg.vol) + ",\"ins\":\"" + jesc(cfg.sIns) + "\",\"coin\":\"" + jesc(cfg.sCoin) +
        "\",\"done\":\"" + jesc(cfg.sDone) + "\",\"end\":\"" + jesc(cfg.sEnd) + "\"}";
+  j += ",\"sv\":" + String(soundVer);
   if (msg.length()) j += ",\"msg\":\"" + jesc(msg) + "\"";
   j += "}";
   return j;
@@ -420,6 +457,40 @@ void redirectPortal() {
   server.send(302, "text/plain", "");
 }
 
+File upFile;
+bool upOk = false;
+
+void handleUpload() {
+  HTTPUpload &u = server.upload();
+  if (u.status == UPLOAD_FILE_START) {
+    upOk = false;
+    if (!fsOk || server.header("X-Pass") != cfg.adminPass) return;
+    upFile = LittleFS.open(server.arg("which") == "done" ? "/done.mp3" : "/coin.mp3", "w");
+    upOk = (bool)upFile;
+  } else if (u.status == UPLOAD_FILE_WRITE) {
+    if (upOk) {
+      if (u.totalSize > MAX_MP3 || upFile.write(u.buf, u.currentSize) != u.currentSize) upOk = false;
+    }
+  } else if (u.status == UPLOAD_FILE_END || u.status == UPLOAD_FILE_ABORTED) {
+    if (upFile) upFile.close();
+    if (u.status == UPLOAD_FILE_ABORTED) upOk = false;
+    if (!upOk && fsOk) LittleFS.remove(server.arg("which") == "done" ? "/done.mp3" : "/coin.mp3");
+  }
+}
+
+void sendMp3(const char *path, const uint8_t *data, size_t len) {
+  server.sendHeader("Cache-Control", "max-age=3600");
+  if (fsOk && LittleFS.exists(path)) {
+    File f = LittleFS.open(path, "r");
+    server.streamFile(f, "audio/mpeg");
+    f.close();
+    return;
+  }
+  server.setContentLength(len);
+  server.send(200, "audio/mpeg", "");
+  server.sendContent((const char *)data, len);
+}
+
 void setupWeb() {
   const char *hdrs[] = {"X-Pass"};
   server.collectHeaders(hdrs, 1);
@@ -427,6 +498,9 @@ void setupWeb() {
   server.on("/", HTTP_GET, []() { server.sendHeader("Cache-Control", "no-store"); server.send(200, "text/html", PORTAL_HTML); });
   server.on("/admin", HTTP_GET, []() { server.sendHeader("Cache-Control", "no-store"); server.send(200, "text/html", ADMIN_HTML); });
   server.on("/snd.js", HTTP_GET, []() { server.send(200, "application/javascript", SND_JS); });
+
+  server.on("/sound/coin.mp3", HTTP_GET, []() { sendMp3("/coin.mp3", COIN_MP3, COIN_MP3_LEN); });
+  server.on("/sound/done.mp3", HTTP_GET, []() { sendMp3("/done.mp3", DONE_MP3, DONE_MP3_LEN); });
 
   server.on("/api/state", HTTP_GET, []() { sendJson(stateJson(clientIp())); });
 
@@ -436,7 +510,10 @@ void setupWeb() {
     String m;
     if (!s) m = "Cannot start from this network";
     else if (slotActive && slotIp != s->ip) m = "Coin slot is busy, please wait";
-    else if (!slotActive) slotOpen(s->ip);
+    else if (!slotActive) {
+      static uint32_t lastIns = 0;
+      if (millis() - lastIns > 1200 || lastIns == 0) { lastIns = millis(); slotOpen(s->ip); }   // ignore double taps
+    }
     else slotLast = millis();
     sendJson(stateJson(ip, m));
   });
@@ -476,7 +553,7 @@ void setupWeb() {
     if (!adminOk()) return;
     String j = "{\"mins\":[";
     for (int i = 0; i < 5; i++) { if (i) j += ","; j += String(cfg.mins[i]); }
-    j += "],\"pmax\":" + String(cfg.pmax) + ",\"slotTo\":" + String(cfg.slotTo) + ",\"vol\":" + String(cfg.vol) + ",\"sndOn\":" + jb(cfg.sndOn);
+    j += "],\"pmax\":" + String(cfg.pmax) + ",\"slotTo\":" + String(cfg.slotTo) + ",\"vol\":" + String(cfg.vol) + ",\"sndOn\":" + jb(cfg.sndOn) + ",\"spkMs\":" + String(cfg.spkMs) + ",\"spkHz\":" + String(cfg.spkHz) + ",\"fs\":" + jb(fsOk);
     j += ",\"apSsid\":\"" + jesc(cfg.apSsid) + "\",\"apPass\":\"" + jesc(cfg.apPass) + "\"";
     j += ",\"u1s\":\"" + jesc(cfg.u1s) + "\",\"u1p\":\"" + jesc(cfg.u1p) + "\",\"u2s\":\"" + jesc(cfg.u2s) + "\",\"u2p\":\"" + jesc(cfg.u2p) + "\"";
     j += ",\"adminPass\":\"" + jesc(cfg.adminPass) + "\"";
@@ -524,6 +601,8 @@ void setupWeb() {
     cfg.slotTo = constrain(server.arg("slotTo").toInt(), 10, 600);
     cfg.vol = constrain(server.arg("vol").toInt(), 0, 100);
     cfg.sndOn = server.arg("sndOn") == "1";
+    cfg.spkMs = constrain(server.arg("spkMs").toInt(), 0, 5000);
+    cfg.spkHz = constrain(server.arg("spkHz").toInt(), 200, 8000);
     cfg.sIns = server.arg("sIns"); cfg.sCoin = server.arg("sCoin"); cfg.sDone = server.arg("sDone"); cfg.sEnd = server.arg("sEnd");
     saveCfg();
     for (int i = 0; i < MAXS; i++) if (sess[i].used && sess[i].pauses > cfg.pmax) sess[i].pauses = cfg.pmax;
@@ -556,6 +635,27 @@ void setupWeb() {
     sendJson(ok ? "{\"msg\":\"Coin added\"}" : "{\"msg\":\"Slot is not open - press INSERT COIN first\"}");
   });
 
+  server.on("/api/admin/upload", HTTP_POST, []() {
+    if (!adminOk()) return;
+    bool ok = upOk;
+    upOk = false;
+    if (ok) soundVer++;
+    sendJson(ok ? "{\"msg\":\"MP3 saved on the ESP32\"}" : "{\"msg\":\"Upload failed (MP3 up to 300KB, storage must be available)\"}");
+  }, handleUpload);
+
+  server.on("/api/admin/rmsound", HTTP_POST, []() {
+    if (!adminOk()) return;
+    if (fsOk) LittleFS.remove(server.arg("which") == "done" ? "/done.mp3" : "/coin.mp3");
+    soundVer++;
+    sendJson("{\"msg\":\"Back to the built-in sound\"}");
+  });
+
+  server.on("/api/admin/beep", HTTP_POST, []() {
+    if (!adminOk()) return;
+    spkBeep();
+    sendJson("{\"msg\":\"Speaker beep\"}");
+  });
+
   server.on("/api/admin/reboot", HTTP_POST, []() {
     if (!adminOk()) return;
     sendJson("{\"msg\":\"Rebooting...\"}");
@@ -583,6 +683,11 @@ void setup() {
   }
 
   loadCfg();
+
+  ledcAttach(PIN_SPK, 2000, 8);
+  ledcWriteTone(PIN_SPK, 0);
+  fsOk = LittleFS.begin(true);
+  Serial.printf("[FS] %s\n", fsOk ? "ready" : "not available (built-in sounds only)");
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP_STA);
@@ -618,4 +723,5 @@ void loop() {
   tickTask();
   staTask();
   ledTask();
+  spkTask();
 }
